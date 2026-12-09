@@ -1,4 +1,5 @@
 import sys
+import os
 import numpy as np
 import threading
 import math
@@ -61,25 +62,49 @@ DIALOGUES = {
     "away": ["Where did you go?", "I'll be here when you get back.", "Taking a break?"]
 }
 
-cv2 = mp = mp_python = mp_vision = YOLO = xgb = None
+cv2 = mp = mp_python = mp_vision = YOLO = xgb = torch = None
 
 class ML:
     ready = False
     error = None
+    closing = False
+    lock = threading.Lock()
     image_model = None
     tabular_model = None
     landmarker = None
-    t0 = time.time()
+    focused_idx = 1
+    t0 = time.monotonic()
+    last_ts_ms = -1
+
+    @classmethod
+    def close(cls):
+        with cls.lock:
+            cls.closing = True
+            lm = cls.landmarker
+            cls.landmarker = None
+        if lm is not None:
+            try:
+                lm.close()
+            except Exception:
+                pass
 
 def _import_ml_libraries():
-    global cv2, mp, mp_python, mp_vision, YOLO, xgb
+    global cv2, mp, mp_python, mp_vision, YOLO, xgb, torch
     import cv2 as _cv2
+    import torch as _torch
     import mediapipe as _mp
     from mediapipe.tasks import python as _mp_python
     from mediapipe.tasks.python import vision as _mp_vision
     from ultralytics import YOLO as _YOLO
     import xgboost as _xgb
-    cv2, mp, mp_python, mp_vision, YOLO, xgb = _cv2, _mp, _mp_python, _mp_vision, _YOLO, _xgb
+    _torch.set_num_threads(1)
+    try:
+        _cv2.setNumThreads(1)
+    except Exception:
+        pass
+    cv2, mp, mp_python, mp_vision, YOLO, xgb, torch = (
+        _cv2, _mp, _mp_python, _mp_vision, _YOLO, _xgb, _torch
+    )
 
 class ModelLoader(QObject):
     loaded = Signal(bool)
@@ -88,38 +113,86 @@ class ModelLoader(QObject):
         threading.Thread(target=self._run, daemon=True).start()
 
     def _run(self):
-        t = time.time()
+        t = time.monotonic()
+        landmarker = None
         try:
             _import_ml_libraries()
-            ML.image_model = YOLO(IMAGE_MODEL_PATH)
-            model = xgb.XGBClassifier()
+            image_model = YOLO(IMAGE_MODEL_PATH)
+            model = xgb.XGBClassifier(n_jobs=1)
             model.load_model(TABULAR_MODEL_PATH)
-            ML.tabular_model = model
+            model.set_params(n_jobs=1)
+            model.get_booster().set_param({"nthread": 1})
             base_options = mp_python.BaseOptions(model_asset_path=str(LANDMARKER_PATH))
             options = mp_vision.FaceLandmarkerOptions(
                 base_options=base_options, output_facial_transformation_matrixes=True,
                 num_faces=1, running_mode=mp_vision.RunningMode.VIDEO
             )
-            ML.landmarker = mp_vision.FaceLandmarker.create_from_options(options)
-            ML.image_model(np.zeros((480, 640, 3), np.uint8), verbose=False)
-            ML.tabular_model.predict_proba(np.array([[0.0, 0.0]]))
-            ML.t0 = time.time()
-            ML.ready = True
-            print(f"Timo: focus models ready in {time.time() - t:.1f}s")
+            landmarker = mp_vision.FaceLandmarker.create_from_options(options)
+            warmup = image_model(np.zeros((480, 640, 3), np.uint8), verbose=False)
+            torch.set_num_threads(1)
+            names = warmup[0].names
+            focused_idx = next((k for k, v in names.items() if str(v).lower() == "focused"), 1)
+            model.get_booster().inplace_predict(np.array([[0.0, 0.0]], dtype=np.float32))
+            with ML.lock:
+                if ML.closing:
+                    try:
+                        landmarker.close()
+                    except Exception:
+                        pass
+                    return
+                ML.image_model = image_model
+                ML.tabular_model = model
+                ML.landmarker = landmarker
+                ML.focused_idx = focused_idx
+                ML.t0 = time.monotonic()
+                ML.last_ts_ms = -1
+                ML.ready = True
+            print(f"Timo: focus models ready in {time.monotonic() - t:.1f}s")
         except Exception as exc:
+            if landmarker is not None:
+                try:
+                    landmarker.close()
+                except Exception:
+                    pass
             ML.error = str(exc)
             print(f"Timo: could not load the focus models: {exc}")
-        self.loaded.emit(ML.ready)
+        if not ML.closing:
+            self.loaded.emit(ML.ready)
 
 def open_camera():
-    cap = cv2.VideoCapture(0, cv2.CAP_DSHOW) if sys.platform == "win32" else cv2.VideoCapture(0)
-    if not cap.isOpened():
+    candidates = []
+    if sys.platform == "win32":
+        candidates.extend([(0, cv2.CAP_DSHOW), (0, None), (1, cv2.CAP_DSHOW), (1, None)])
+    else:
+        candidates.extend([(0, None), (1, None)])
+
+    for idx, backend in candidates:
+        cap = cv2.VideoCapture(idx) if backend is None else cv2.VideoCapture(idx, backend)
+        if cap.isOpened():
+            cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+            cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
+            cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
+            return cap
         cap.release()
-        cap = cv2.VideoCapture(0)
-    return cap
+    return cv2.VideoCapture()
 
 class VisionWorker(QThread):
     state_changed = Signal(str)
+    camera_error = Signal(str)
+    calibration_changed = Signal(bool)
+
+    CALIBRATION_SECONDS = 2.5
+    CALIBRATION_MIN_FRAMES = 15
+    CALIBRATION_INTERVAL = 0.10
+    TRACK_INTERVAL = 0.20
+    YOLO_INTERVAL = 0.50
+    EMA_TAU = 0.6
+    WINDOW_SECONDS = 10.0
+    AWAY_SECONDS = 5.0
+    NO_FACE_RESET_SECONDS = 2.0
+    STATE_DEBOUNCE = 3.0
+    AWAY_RETURN_DEBOUNCE = 1.5
+    READ_FAIL_TIMEOUT = 5.0
 
     def __init__(self):
         super().__init__()
@@ -127,16 +200,19 @@ class VisionWorker(QThread):
         self.reset_state()
 
     def reset_state(self, keep_calibration=False):
-        now = time.time()
+        now = time.monotonic()
         keep = (keep_calibration and getattr(self, "is_calibrated", False)
                 and now - getattr(self, "calibrated_at", 0.0) < 1800)
         self.last_face_time = now
+        self.last_sample_time = now
+        self.last_yolo_time = 0.0
+        self.last_p_image = 0.5
         if not keep:
             self.calibration_frames = []
+            self.calibration_start = now
             self.baseline_pitch = 0.0
             self.baseline_yaw = 0.0
             self.is_calibrated = False
-        self.ALPHA = 0.15
         self.p_smoothed = 0.5
         self.score_history = deque()
         self.current_state = "FOCUSED"
@@ -153,6 +229,33 @@ class VisionWorker(QThread):
             yaw   = math.atan2(-R[2, 0], sy)
         return math.degrees(pitch), math.degrees(yaw)
 
+    def _classify_window(self, window_avg):
+        if window_avg >= 0.6:
+            return "FOCUSED"
+        if window_avg <= 0.4:
+            return "DISTRACTED"
+        if self.current_state in ("FOCUSED", "DISTRACTED"):
+            return self.current_state
+        return "FOCUSED" if window_avg >= 0.5 else "DISTRACTED"
+
+    def _update_state(self, target_state, now):
+        if target_state == self.current_state:
+            self.pending_state = None
+            return
+        if target_state == "AWAY":
+            self.current_state = "AWAY"
+            self.pending_state = None
+            self.state_changed.emit("AWAY")
+            return
+        debounce = self.AWAY_RETURN_DEBOUNCE if self.current_state == "AWAY" else self.STATE_DEBOUNCE
+        if target_state != self.pending_state:
+            self.pending_state = target_state
+            self.state_change_timer = now
+        elif now - self.state_change_timer >= debounce:
+            self.current_state = target_state
+            self.pending_state = None
+            self.state_changed.emit(self.current_state)
+
     def start_camera(self):
         if self.isRunning():
             return
@@ -167,94 +270,109 @@ class VisionWorker(QThread):
     stop = stop_camera
 
     def run(self):
-        while self.running and not ML.ready and ML.error is None:
+        while self.running and not ML.ready and ML.error is None and not ML.closing:
             self.msleep(100)
-        if not self.running:
+        if not self.running or ML.closing:
             return
         if not ML.ready:
             print("Timo: focus models are not available, so the camera stays off.")
+            self.camera_error.emit("Focus models unavailable — timer only.")
             return
 
         cap = open_camera()
         if not cap.isOpened():
             print("Timo: could not open the camera.")
             cap.release()
+            self.camera_error.emit("Camera unavailable — timer only.")
             return
 
         self.reset_state(keep_calibration=True)
-        try:
-            while self.running:
-                ret, frame = cap.read()
-                if not ret:
-                    self.msleep(30)
-                    continue
-                frame = cv2.flip(frame, 1)
-                now = time.time()
+        if not self.is_calibrated:
+            self.calibration_changed.emit(True)
 
-                results_img = ML.image_model(frame, verbose=False)
-                classes = results_img[0].names
-                probs = results_img[0].probs.data.cpu().numpy()
-                focused_idx = [k for k, v in classes.items() if v == 'focused'][0]
-                p_image = probs[focused_idx]
+        read_fail_since = None
+        try:
+            while self.running and not ML.closing:
+                loop_start = time.monotonic()
+                ret, frame = cap.read()
+                if not ret or frame is None:
+                    if read_fail_since is None:
+                        read_fail_since = loop_start
+                    elif loop_start - read_fail_since >= self.READ_FAIL_TIMEOUT:
+                        print("Timo: camera feed stopped responding.")
+                        self.camera_error.emit("Camera disconnected — timer only.")
+                        return
+                    self.msleep(50)
+                    continue
+                read_fail_since = None
+
+                frame = cv2.flip(frame, 1)
+                now = time.monotonic()
 
                 rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
                 mp_img = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
-                t_ms = int((now - ML.t0) * 1000)
-                result = ML.landmarker.detect_for_video(mp_img, t_ms)
+                with ML.lock:
+                    if ML.closing or ML.landmarker is None:
+                        return
+                    t_ms = max(ML.last_ts_ms + 1, int((now - ML.t0) * 1000))
+                    ML.last_ts_ms = t_ms
+                    result = ML.landmarker.detect_for_video(mp_img, t_ms)
 
-                p_tabular = 0.5
                 target_state = self.current_state
 
-                if result.face_landmarks:
+                if result.face_landmarks and result.facial_transformation_matrixes:
                     self.last_face_time = now
                     M = np.asarray(result.facial_transformation_matrixes[0])
                     pitch, yaw = self.get_euler_angles(M[:3, :3])
 
                     if not self.is_calibrated:
                         self.calibration_frames.append((pitch, yaw))
-                        if len(self.calibration_frames) >= 50:
-                            self.baseline_pitch = sum(f[0] for f in self.calibration_frames) / len(self.calibration_frames)
-                            self.baseline_yaw = sum(f[1] for f in self.calibration_frames) / len(self.calibration_frames)
+                        if (len(self.calibration_frames) >= self.CALIBRATION_MIN_FRAMES
+                                and now - self.calibration_start >= self.CALIBRATION_SECONDS):
+                            self.baseline_pitch = float(np.median([f[0] for f in self.calibration_frames]))
+                            self.baseline_yaw = float(np.median([f[1] for f in self.calibration_frames]))
                             self.is_calibrated = True
                             self.calibrated_at = now
-                        self.msleep(30)
-                        continue
+                            self.last_sample_time = now
+                            self.calibration_changed.emit(False)
+                    else:
+                        if now - self.last_yolo_time >= self.YOLO_INTERVAL:
+                            results_img = ML.image_model(frame, verbose=False)
+                            probs = results_img[0].probs.data.cpu().numpy()
+                            self.last_p_image = float(probs[ML.focused_idx])
+                            self.last_yolo_time = now
 
-                    pitch_cal = pitch - self.baseline_pitch
-                    yaw_cal = yaw - self.baseline_yaw
-                    p_tabular = ML.tabular_model.predict_proba(np.array([[pitch_cal, yaw_cal]]))[0][1]
+                        pitch_cal = pitch - self.baseline_pitch
+                        yaw_cal = yaw - self.baseline_yaw
+                        p_tabular = float(ML.tabular_model.get_booster().inplace_predict(
+                            np.array([[pitch_cal, yaw_cal]], dtype=np.float32)
+                        )[0])
 
-                    p_fused = 0.2 * p_image + 0.8 * p_tabular
-                    self.p_smoothed = (self.ALPHA * p_fused) + ((1 - self.ALPHA) * self.p_smoothed)
+                        p_fused = 0.2 * self.last_p_image + 0.8 * p_tabular
+                        dt = max(0.01, min(now - self.last_sample_time, 2.0))
+                        self.last_sample_time = now
+                        alpha = 1.0 - math.exp(-dt / self.EMA_TAU)
+                        self.p_smoothed = (alpha * p_fused) + ((1.0 - alpha) * self.p_smoothed)
 
-                    self.score_history.append((now, self.p_smoothed))
-                    while self.score_history and now - self.score_history[0][0] > 10.0:
-                        self.score_history.popleft()
+                        self.score_history.append((now, self.p_smoothed))
+                        while self.score_history and now - self.score_history[0][0] > self.WINDOW_SECONDS:
+                            self.score_history.popleft()
 
-                    window_avg = sum(s for t, s in self.score_history) / len(self.score_history)
-
-                    if window_avg >= 0.6: target_state = "FOCUSED"
-                    elif window_avg <= 0.4: target_state = "DISTRACTED"
-                    else: target_state = "FOCUSED"
-
+                        window_avg = sum(s for _, s in self.score_history) / len(self.score_history)
+                        target_state = self._classify_window(window_avg)
+                        self._update_state(target_state, now)
                 else:
                     time_away = now - self.last_face_time
-                    target_state = "AWAY" if time_away > 5.0 else "NO FACE"
-                    self.score_history.clear()
-                    self.p_smoothed = 0.5
+                    if time_away > self.NO_FACE_RESET_SECONDS:
+                        self.score_history.clear()
+                        self.p_smoothed = 0.5
+                    if self.is_calibrated and time_away > self.AWAY_SECONDS:
+                        self._update_state("AWAY", now)
 
-                if target_state != self.current_state:
-                    if target_state != self.pending_state:
-                        self.pending_state = target_state
-                        self.state_change_timer = now
-                    elif now - self.state_change_timer >= 3.0:
-                        self.current_state = target_state
-                        self.pending_state = None
-                        self.state_changed.emit(self.current_state)
-                else:
-                    self.pending_state = None
-
-                self.msleep(50)
+                interval = self.CALIBRATION_INTERVAL if not self.is_calibrated else self.TRACK_INTERVAL
+                remaining_ms = int((interval - (time.monotonic() - loop_start)) * 1000)
+                if remaining_ms > 5:
+                    self.msleep(remaining_ms)
         finally:
             cap.release()
 
@@ -336,7 +454,9 @@ class Stage(QWidget):
         self.idx = 0
         self.direction = 1
         self.phase = 0.0
-        self.last_step = time.monotonic()
+        now = time.monotonic()
+        self.last_step = now
+        self._last_tick = now
         for kind, count in self.COUNTS:
             loaded = []
             for i in range(count):
@@ -346,7 +466,28 @@ class Stage(QWidget):
             self.frames[kind] = loaded
         self.ticker = QTimer(self)
         self.ticker.timeout.connect(self._tick)
-        self.ticker.start(33)
+
+    def _sync_ticker(self):
+        using_movie = (self.kind == "cheer" and self.movie is not None and self.movie.isValid())
+        if self.isVisible() and not using_movie:
+            if not self.ticker.isActive():
+                self._last_tick = time.monotonic()
+                self.ticker.start(33)
+        elif self.ticker.isActive():
+            self.ticker.stop()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._last_tick = time.monotonic()
+        self._sync_movie()
+        self._sync_ticker()
+
+    def hideEvent(self, event):
+        super().hideEvent(event)
+        if self.ticker.isActive():
+            self.ticker.stop()
+        if self.movie is not None:
+            self.movie.stop()
 
     def set_kind(self, kind):
         if kind == self.kind:
@@ -356,10 +497,11 @@ class Stage(QWidget):
         self.direction = 1
         self.last_step = time.monotonic()
         self._sync_movie()
+        self._sync_ticker()
         self.update()
 
     def _sync_movie(self):
-        if self.kind == "cheer":
+        if self.kind == "cheer" and self.isVisible():
             path = complete_gif_path()
             if path is not None:
                 if self.movie is None:
@@ -372,10 +514,13 @@ class Stage(QWidget):
 
     def _tick(self):
         if not self.isVisible():
+            self.ticker.stop()
             return
-        self.phase += 0.033
-        frames = self.frames.get(self.kind) or []
         now = time.monotonic()
+        dt = min(0.1, max(0.0, now - self._last_tick))
+        self._last_tick = now
+        self.phase += dt
+        frames = self.frames.get(self.kind) or []
         if len(frames) > 1 and now - self.last_step >= self.STEP_SECONDS[self.kind]:
             self.last_step = now
             if self.kind in ("idle", "pause"):
@@ -603,14 +748,17 @@ class CompanionOverlay(QWidget):
         self.setAttribute(Qt.WA_TranslucentBackground)
         self.setFixedWidth(self.WIDTH)
 
-        self.dashboard = None            
+        self.dashboard = None
         self.movie = None
-        self.base_anim = "away"       
+        self.base_anim = "away"
         self._cheer_until = 0.0
+        self._cheer_timer = QTimer(self)
+        self._cheer_timer.setSingleShot(True)
+        self._cheer_timer.timeout.connect(self._end_cheer)
         self.expanded = True
         self._placed = False
         self.old_pos = None
-        self.last_reaction_time = time.time()
+        self.last_reaction_time = time.monotonic()
         self.COOLDOWN = 15.0
         self.distraction_count = 0
 
@@ -737,28 +885,34 @@ class CompanionOverlay(QWidget):
     PNG_KINDS = {"focused": "focus", "break": "break"}
     FALLBACK_KINDS = {"distracted": "pause", "away": "idle", "complete": "cheer"}
 
+    def _stop_movie(self):
+        if self.movie is not None:
+            self.movie.stop()
+            self.sprite_label.setMovie(None)
+            self.movie.deleteLater()
+            self.movie = None
+
     def _show_frames(self, kind):
         if not self.sprite.frames.get(kind):
             return False
-        if self.movie is not None:
-            self.movie.stop()
+        self._stop_movie()
         self.sprite.set_kind(kind)
         self.sprite_stack.setCurrentIndex(0)
         return True
 
     def set_animation(self, state_name):
         self.base_anim = state_name
-        if time.time() < self._cheer_until:
-            return                      
+        if time.monotonic() < self._cheer_until:
+            return
         self._apply_animation(state_name)
 
     def cheer_once(self, ms=1300):
-        self._cheer_until = time.time() + ms / 1000.0
+        self._cheer_until = time.monotonic() + ms / 1000.0
         self._apply_animation("complete")
-        QTimer.singleShot(ms + 60, self._end_cheer)
+        self._cheer_timer.start(ms + 60)
 
     def _end_cheer(self):
-        if time.time() >= self._cheer_until:
+        if time.monotonic() >= self._cheer_until:
             self._apply_animation(self.base_anim)
 
     def _apply_animation(self, state_name):
@@ -767,20 +921,23 @@ class CompanionOverlay(QWidget):
             return
         path = complete_gif_path() if state_name == "complete" else ASSETS_DIR / f"{state_name}.gif"
         if path is not None and path.exists():
+            self._stop_movie()
             self.sprite_label.setStyleSheet("")
             self.sprite_label.setText("")
-            self.movie = QMovie(str(path))
+            self.movie = QMovie(str(path), parent=self)
             self.movie.jumpToFrame(0)
             size = self.movie.currentImage().size()
             if size.width() > 0 and size.height() > 0:
-                size.scale(self.sprite_label.size(), Qt.KeepAspectRatio)   
+                size.scale(self.sprite_label.size(), Qt.KeepAspectRatio)
                 self.movie.setScaledSize(size)
             self.sprite_label.setMovie(self.movie)
-            self.movie.start()
+            if self.isVisible():
+                self.movie.start()
             self.sprite_stack.setCurrentIndex(1)
             return
         if self._show_frames(self.FALLBACK_KINDS.get(state_name, "idle")):
             return
+        self._stop_movie()
         self.sprite_label.setText(f"🎬\n{state_name}.gif")
         self.sprite_label.setStyleSheet("border: 1px dashed gray; color: gray; font-size: 10px;")
         self.sprite_stack.setCurrentIndex(1)
@@ -824,6 +981,16 @@ class CompanionOverlay(QWidget):
             bar = self.todo_scroll.verticalScrollBar()
             QTimer.singleShot(40, lambda: bar.setValue(bar.maximum()))   
 
+    def _clamp_to_screen(self):
+        screen = self.screen() or QGuiApplication.primaryScreen()
+        if screen is None:
+            return
+        geo = screen.availableGeometry()
+        x = max(geo.left(), min(self.x(), geo.right() - self.width()))
+        y = max(geo.top(), min(self.y(), geo.bottom() - self.height()))
+        if x != self.x() or y != self.y():
+            self.move(x, y)
+
     def toggle_todos(self):
         self.expanded = not self.expanded
         self.todo_box.setVisible(self.expanded)
@@ -831,21 +998,32 @@ class CompanionOverlay(QWidget):
         self.collapse_btn.setIcon(svg_icon(icon, 14, C["accent"]))
         self.collapse_btn.setToolTip("Hide the to-do list" if self.expanded else "Show the to-do list")
         self.adjustSize()
+        self._clamp_to_screen()
 
     def showEvent(self, event):
         super().showEvent(event)
-        if not self._placed:                      
+        if not self._placed:
             self._placed = True
             self.adjustSize()
-            geo = QGuiApplication.primaryScreen().availableGeometry()
-            self.move(geo.right() - self.width() - 20, geo.bottom() - self.height() - 20)
+            screen = QGuiApplication.primaryScreen()
+            if screen is not None:
+                geo = screen.availableGeometry()
+                self.move(geo.right() - self.width() - 20, geo.bottom() - self.height() - 20)
+        if self.movie is not None and self.sprite_stack.currentIndex() == 1:
+            self.movie.start()
+
+    def hideEvent(self, event):
+        super().hideEvent(event)
+        self._cheer_timer.stop()
+        if self.movie is not None:
+            self.movie.stop()
 
     def mousePressEvent(self, event):
         if event.button() == Qt.LeftButton:
             self.old_pos = event.globalPosition().toPoint()
 
     def mouseMoveEvent(self, event):
-        if self.old_pos:
+        if self.old_pos is not None and (event.buttons() & Qt.LeftButton):
             delta = event.globalPosition().toPoint() - self.old_pos
             self.move(self.pos() + delta)
             self.old_pos = event.globalPosition().toPoint()
@@ -875,14 +1053,20 @@ class MainWindow(QMainWindow):
         self.setWindowTitle("Timo")
         self.BASE_W, self.BASE_H = 820, 580
         self.setMinimumSize(680, 520)
-        geo = QGuiApplication.primaryScreen().availableGeometry()
-        w = max(680, min(self.BASE_W, int(geo.width() * 0.85)))
-        h = max(520, min(self.BASE_H, int(geo.height() * 0.85)))
-        self.resize(w, h)
-        self.move(geo.center().x() - w // 2, geo.center().y() - h // 2)
+        screen = QGuiApplication.primaryScreen()
+        if screen is not None:
+            geo = screen.availableGeometry()
+            w = max(680, min(self.BASE_W, int(geo.width() * 0.85)))
+            h = max(520, min(self.BASE_H, int(geo.height() * 0.85)))
+            self.resize(w, h)
+            self.move(geo.center().x() - w // 2, geo.center().y() - h // 2)
+        else:
+            self.resize(self.BASE_W, self.BASE_H)
         self._last_scale = None
+        self._shut_down = False
+        self._timer_deadline = None
 
-        self.mode = "focus"            
+        self.mode = "focus"
         self.focus_min = 25
         self.break_min = 5
         self.task = ""
@@ -900,8 +1084,20 @@ class MainWindow(QMainWindow):
 
         self.timer_state = "IDLE"
         self.time_left = self.focus_min * 60
-        self.pomodoro_timer = QTimer()
+        self.pomodoro_timer = QTimer(self)
         self.pomodoro_timer.timeout.connect(self.update_timer)
+
+        self._break_transition_timer = QTimer(self)
+        self._break_transition_timer.setSingleShot(True)
+        self._break_transition_timer.timeout.connect(lambda: self.start_break())
+
+        self._celebrate_refresh_timer = QTimer(self)
+        self._celebrate_refresh_timer.setSingleShot(True)
+        self._celebrate_refresh_timer.timeout.connect(self.refresh)
+
+        self._task_cheer_timer = QTimer(self)
+        self._task_cheer_timer.setSingleShot(True)
+        self._task_cheer_timer.timeout.connect(self._end_task_cheer)
 
         self._build_ui()
         self.setStyleSheet(STYLE)
@@ -910,7 +1106,9 @@ class MainWindow(QMainWindow):
         self.overlay.dashboard = self
 
         self.vision = VisionWorker()
-        self.vision.state_changed.connect(self.on_state_changed)   
+        self.vision.state_changed.connect(self.on_state_changed)
+        self.vision.camera_error.connect(self.on_camera_error)
+        self.vision.calibration_changed.connect(self.on_calibration_changed)
 
         self.models_loading = True
         self.loader = ModelLoader()
@@ -925,16 +1123,46 @@ class MainWindow(QMainWindow):
             data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
         except Exception:
             return
-        for key in ("focus_min", "break_min", "task", "todos", "next_id", "harvest_min",
-                    "harvest_tasks", "completed", "sound", "sample"):
-            if key in data:
+        if not isinstance(data, dict):
+            return
+        if isinstance(data.get("focus_min"), int) and 1 <= data["focus_min"] <= 180:
+            self.focus_min = data["focus_min"]
+        if isinstance(data.get("break_min"), int) and 1 <= data["break_min"] <= 60:
+            self.break_min = data["break_min"]
+        if isinstance(data.get("task"), str):
+            self.task = data["task"][:60]
+        if isinstance(data.get("todos"), list):
+            valid_todos = []
+            seen_ids = set()
+            for item in data["todos"]:
+                if (isinstance(item, dict) and isinstance(item.get("id"), int)
+                        and isinstance(item.get("text"), str) and item["id"] not in seen_ids):
+                    valid_todos.append({
+                        "id": item["id"],
+                        "text": item["text"][:80],
+                        "done": bool(item.get("done", False)),
+                    })
+                    seen_ids.add(item["id"])
+            self.todos = valid_todos
+        max_id = max((t["id"] for t in self.todos), default=0)
+        if isinstance(data.get("next_id"), int) and data["next_id"] > max_id:
+            self.next_id = data["next_id"]
+        else:
+            self.next_id = max(self.next_id, max_id + 1)
+        for key in ("harvest_min", "harvest_tasks", "completed"):
+            if isinstance(data.get(key), int) and data[key] >= 0:
+                setattr(self, key, data[key])
+        for key in ("sound", "sample"):
+            if isinstance(data.get(key), bool):
                 setattr(self, key, data[key])
 
     def _save_state(self):
         try:
             data = {k: getattr(self, k) for k in ("focus_min", "break_min", "task", "todos", "next_id",
                                                   "harvest_min", "harvest_tasks", "completed", "sound", "sample")}
-            STATE_FILE.write_text(json.dumps(data), encoding="utf-8")
+            tmp = STATE_FILE.with_suffix(".tmp")
+            tmp.write_text(json.dumps(data), encoding="utf-8")
+            os.replace(tmp, STATE_FILE)
         except Exception:
             pass
 
@@ -1218,7 +1446,7 @@ class MainWindow(QMainWindow):
         self.sample_label.setVisible(bool(self.sample and self.todos) and h >= 600)
 
     def _stage_kind(self):
-        if time.time() < max(self.celebrate_until, self.task_cheer_until):
+        if time.monotonic() < max(self.celebrate_until, self.task_cheer_until):
             return "cheer"
         if self.mode == "break":
             return "break"
@@ -1230,14 +1458,14 @@ class MainWindow(QMainWindow):
 
     def celebrate_task(self):
         ms = complete_gif_ms()
-        self.task_cheer_until = time.time() + ms / 1000.0
+        self.task_cheer_until = time.monotonic() + ms / 1000.0
         self.stage.set_kind("cheer")
         if self.overlay.isVisible():
             self.overlay.cheer_once(ms)
-        QTimer.singleShot(ms + 100, self._end_task_cheer)
+        self._task_cheer_timer.start(ms + 100)
 
     def _end_task_cheer(self):
-        if time.time() >= self.task_cheer_until:
+        if time.monotonic() >= self.task_cheer_until:
             self.stage.set_kind(self._stage_kind())
 
     def _on_models_loaded(self, ok):
@@ -1247,7 +1475,12 @@ class MainWindow(QMainWindow):
         self.refresh()
 
     def _stop_timer(self):
+        if self.pomodoro_timer.isActive() and self._timer_deadline is not None:
+            self.time_left = max(0, math.ceil(self._timer_deadline - time.monotonic()))
+        self._timer_deadline = None
         self.pomodoro_timer.stop()
+        self._break_transition_timer.stop()
+        self._celebrate_refresh_timer.stop()
         self.vision.stop_camera()
 
     def total_seconds(self):
@@ -1416,23 +1649,34 @@ class MainWindow(QMainWindow):
             self.start_break()
 
     def pause_from_overlay(self):
+        was_complete = self.timer_state == "COMPLETE"
         self._stop_timer()
-        self.note = "Paused. Press resume to continue."
+        if was_complete:
+            self.timer_state = "IDLE"
+            self.mode = "break"
+            self.time_left = self.break_min * 60
+        else:
+            self.note = "Paused. Press resume to continue."
         self.refresh()
         self.show()
         self.raise_()
         self.activateWindow()
 
     def start_focus(self, resume=False):
+        self._break_transition_timer.stop()
+        self._celebrate_refresh_timer.stop()
         self.mode = "focus"
         self.timer_state = "FOCUS"
         if not resume:
             self.time_left = self.focus_min * 60
         self.note = ""
         self.celebrate_until = 0.0
-        self.pomodoro_timer.start(1000)
-        self.vision.start_camera()         
+        self._timer_deadline = time.monotonic() + self.time_left
+        self.pomodoro_timer.start(250)
+        self.vision.start_camera()
 
+        self.overlay.distraction_count = 0
+        self.overlay.last_reaction_time = time.monotonic()
         self.hide()
         self.overlay.show()
         self.overlay.set_animation("focused")
@@ -1441,13 +1685,16 @@ class MainWindow(QMainWindow):
         self.refresh()
 
     def start_break(self, resume=False):
+        self._break_transition_timer.stop()
+        self._celebrate_refresh_timer.stop()
         self.mode = "break"
         self.timer_state = "BREAK"
         if not resume:
             self.time_left = self.break_min * 60
         self.note = ""
-        self.vision.stop_camera()          
-        self.pomodoro_timer.start(1000)
+        self.vision.stop_camera()
+        self._timer_deadline = time.monotonic() + self.time_left
+        self.pomodoro_timer.start(250)
 
         self.hide()
         self.overlay.show()
@@ -1463,9 +1710,16 @@ class MainWindow(QMainWindow):
         self.harvest_tasks += done
         self.todos = [t for t in self.todos if not t["done"]]
         self.note = (f"{done} {'task' if done == 1 else 'tasks'} finished. " if done else "Session done. ") + "Nice work."
+        self._save_state()
+        self.overlay.sync()
 
     def update_timer(self):
-        self.time_left -= 1
+        if self._timer_deadline is None:
+            return
+        remaining = max(0, math.ceil(self._timer_deadline - time.monotonic()))
+        if remaining == self.time_left and remaining > 0:
+            return
+        self.time_left = remaining
         self.overlay.timer_label.setText(fmt_time(self.time_left))
         self._paint_time()
 
@@ -1478,29 +1732,42 @@ class MainWindow(QMainWindow):
                 self._finish_focus_session()
                 self.overlay.set_animation("complete")
                 self.overlay.speech.setText("Session complete! Great work!")
-                QTimer.singleShot(5000, lambda: self.start_break())
+                self._break_transition_timer.start(5000)
             elif self.timer_state == "BREAK":
                 self.timer_state = "IDLE"
                 self.mode = "focus"
                 self.time_left = self.focus_min * 60
                 self.note = "Break over. Ready for the next one."
-                self.celebrate_until = time.time() + 6.0
-                QTimer.singleShot(6200, self.refresh)
+                self.celebrate_until = time.monotonic() + 6.0
+                self._celebrate_refresh_timer.start(6200)
                 self.overlay.hide()
                 self.refresh()
                 self.show()
                 self.raise_()
 
+    def on_camera_error(self, message):
+        self.note = message
+        if self.overlay.isVisible() and self.timer_state == "FOCUS":
+            self.overlay.speech.setText(message)
+        self.status_label.setText(message)
+
+    def on_calibration_changed(self, calibrating):
+        if self.timer_state != "FOCUS" or not self.overlay.isVisible():
+            return
+        if calibrating:
+            self.overlay.speech.setText("Calibrating posture... look at the screen.")
+        else:
+            self.speak("Calibrated! Let's focus.")
+
     def on_state_changed(self, state):
-        now = time.time()
+        now = time.monotonic()
         time_since_reaction = now - self.overlay.last_reaction_time
 
         if self.timer_state != "FOCUS":
-            return                          
+            return
 
         if state == "FOCUSED":
-            if self.timer_state != "COMPLETE":
-                self.overlay.set_animation("focused")
+            self.overlay.set_animation("focused")
             if time_since_reaction > 3.0:
                 self.speak(random.choice(DIALOGUES["focused"]))
             self.overlay.distraction_count = 0
@@ -1521,16 +1788,19 @@ class MainWindow(QMainWindow):
 
     def speak(self, text):
         self.overlay.speech.setText(text)
-        self.overlay.last_reaction_time = time.time()
+        self.overlay.last_reaction_time = time.monotonic()
+
+    def shutdown(self):
+        if self._shut_down:
+            return
+        self._shut_down = True
+        self._stop_timer()
+        self._task_cheer_timer.stop()
+        self._save_state()
+        ML.close()
 
     def closeEvent(self, event):
-        self._save_state()
-        self.vision.stop()
-        try:
-            if ML.landmarker is not None:
-                ML.landmarker.close()
-        except Exception:
-            pass
+        self.shutdown()
         event.accept()
 
 if __name__ == '__main__':
@@ -1558,7 +1828,7 @@ if __name__ == '__main__':
     timer.timeout.connect(lambda: None)
 
     window = MainWindow()
-    app.aboutToQuit.connect(window.close)
+    app.aboutToQuit.connect(window.shutdown)
 
     window.show()
     sys.exit(app.exec())
