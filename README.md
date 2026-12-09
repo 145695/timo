@@ -58,3 +58,83 @@ Timo was built entirely from scratch during a 7-day sprint:
 <div align="center">
   <i>Take a deep breath, put your phone away, and let's get to work. Timo is watching! 🦉</i>
 </div>
+
+
+---
+
+## 💻 Running & Building from Source
+
+### Prerequisites
+- Python **3.10 – 3.12**
+- A webcam (optional — the Pomodoro timer still works without one)
+
+### Run Locally
+
+**Linux / macOS:**
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+python src/main.py
+```
+
+**Windows (PowerShell):**
+```powershell
+py -3.12 -m venv .venv
+.\.venv\Scripts\Activate.ps1
+pip install -r requirements.txt
+python src\main.py
+```
+
+**Run tests:**
+```bash
+python -m unittest discover -s tests -v
+```
+
+---
+
+### Build Executable (Linux)
+
+1. Install dependencies and PyInstaller in your virtual environment:
+   ```bash
+   source .venv/bin/activate
+   pip install -r requirements.txt pyinstaller
+   ```
+2. Build the standalone bundle:
+   ```bash
+   pyinstaller --noconfirm --windowed --name timo \
+     --paths src \
+     --add-data "assets:assets" \
+     --add-data "models:models" \
+     src/main.py
+   ```
+3. Run the built app:
+   ```bash
+   ./dist/timo/timo
+   ```
+
+> **Note for Linux:** Make sure your user has webcam access (e.g., in the `video` group) and Qt platform libraries installed (`libxcb-cursor0`, `libegl1`, `libgl1` on Debian/Ubuntu, or `qt6-wayland` / `qt6-base` on Arch).
+
+---
+
+### Build Executable (Windows)
+
+1. Install dependencies and PyInstaller in your virtual environment:
+   ```powershell
+   .\.venv\Scripts\Activate.ps1
+   pip install -r requirements.txt pyinstaller
+   ```
+2. Build the standalone bundle:
+   ```powershell
+   pyinstaller --noconfirm --windowed --name Timo `
+     --icon assets\timo.ico `
+     --paths src `
+     --add-data "assets;assets" `
+     --add-data "models;models" `
+     src\main.py
+   ```
+3. Run the built app:
+   ```powershell
+   .\dist\Timo\Timo.exe
+   ```
+   *(Optional)* Package the `dist\Timo\` folder with **Inno Setup** to produce `Timo_Installer.exe`.
